@@ -18,13 +18,18 @@ export interface StreamerProfile {
   lightweightInstance: boolean
   autoLaunch: boolean
   closeAfterStop: boolean
+  kickEnabled: boolean
+  kickServer: string
+  hasKickStreamKey: boolean
   createdAt: string
   updatedAt: string
 }
 
-export interface ProfileInput extends Omit<StreamerProfile, 'hasObsPassword' | 'hasStreamKey' | 'createdAt' | 'updatedAt'> {
+export interface ProfileInput extends Omit<StreamerProfile, 'hasObsPassword' | 'hasStreamKey' | 'hasKickStreamKey' | 'createdAt' | 'updatedAt'> {
   obsPassword?: string
   streamKey?: string
+  kickStreamKey?: string
+  hasKickStreamKey?: boolean
   hasObsPassword?: boolean
   hasStreamKey?: boolean
 }

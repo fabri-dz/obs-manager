@@ -1,6 +1,6 @@
 {
   "name": "obs-manager",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "private": true,
   "description": "Panel local para administrar multiples transmisiones de OBS",
   "repository": {
@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
+    "ffmpeg-static": "^5.3.0",
     "obs-websocket-js": "^5.0.7",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
@@ -51,6 +52,9 @@
       "dist/**/*",
       "electron/**/*",
       "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
     ],
     "win": {
       "target": "nsis"

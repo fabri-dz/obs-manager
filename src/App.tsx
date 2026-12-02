@@ -26,12 +26,15 @@ const blankProfile = (port = 4455): ProfileInput => ({
   lightweightInstance: true,
   autoLaunch: true,
   closeAfterStop: false,
+  kickEnabled: false,
+  kickServer: 'rtmps://fa723fc1b171.global-contribute.live-video.net/app',
+  kickStreamKey: '',
   streamKey: '',
   obsPassword: '',
 })
 
 function toInput(profile: StreamerProfile): ProfileInput {
-  return { ...profile, streamKey: '', obsPassword: '' }
+  return { ...profile, streamKey: '', kickStreamKey: '', obsPassword: '' }
 }
 
 function formatRemaining(endAt: number | null, now: number) {
@@ -203,7 +206,7 @@ function App() {
                     <div className="avatar">{profile.name.slice(0, 2).toUpperCase()}</div>
                     <div className="identity">
                       <h3>{profile.name}</h3>
-                      <span>{profile.platform} · Puerto {profile.obsPort}</span>
+                      <span>{profile.platform}{profile.kickEnabled ? ' + Kick' : ''} · Puerto {profile.obsPort}</span>
                     </div>
                     <div className={`status status-${runtime?.state || 'offline'}`}>
                       <i /> {stateLabel(runtime)}
@@ -371,6 +374,19 @@ function ProfileEditor({ value, existing, saving, onChange, onClose, onSave, onD
                 <label><span>Nombre reconocido por OBS</span><input value={value.serviceName} onChange={(event) => set('serviceName', event.target.value)} placeholder="Twitch" /></label>
               ) : (
                 <label><span>URL del servidor RTMP *</span><input value={value.server} onChange={(event) => set('server', event.target.value)} placeholder="rtmp://servidor/app" /></label>
+              )}
+            </div>
+          </div>
+
+          <div className="form-section">
+            <h3>Kick simultáneo</h3>
+            <div className="form-grid two">
+              <label className="check full"><input type="checkbox" checked={value.kickEnabled} onChange={(event) => set('kickEnabled', event.target.checked)} /><span><strong>Transmitir también en Kick</strong><small>Reenvía la misma señal de OBS a Kick sin volver a codificar. Requiere la clave principal configurada.</small></span></label>
+              {value.kickEnabled && (
+                <>
+                  <label className="full"><span>Clave de Kick {existing && value.hasKickStreamKey ? '· ya guardada' : ''}</span><input type="password" value={value.kickStreamKey || ''} onChange={(event) => set('kickStreamKey', event.target.value)} placeholder={existing && value.hasKickStreamKey ? 'Dejar vacío para conservarla' : 'sk_us-west-2_...'} autoComplete="off" /></label>
+                  <label className="full"><span>URL del servidor de Kick</span><input value={value.kickServer} onChange={(event) => set('kickServer', event.target.value)} placeholder="rtmps://...live-video.net/app" /></label>
+                </>
               )}
             </div>
           </div>

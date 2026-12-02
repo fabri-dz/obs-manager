@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const net = require('node:net')
 const { autoUpdater } = require('electron-updater')
 
 let mainWindow
@@ -12,6 +13,10 @@ const runtimes = new Map()
 const clients = new Map()
 const launchedProcesses = new Map()
 const stopping = new Set()
+const relays = new Map()
+const RELAY_APP = 'obsmanager-relay'
+const DEFAULT_KICK_SERVER = 'rtmps://fa723fc1b171.global-contribute.live-video.net/app'
+const DEFAULT_TWITCH_SERVER = 'rtmp://live.twitch.tv/app'
 let updateState = {
   status: 'idle',
   currentVersion: app.getVersion(),
@@ -73,9 +78,12 @@ function decryptSecret(value) {
 }
 
 function sanitizeProfile(profile) {
-  const { streamKeyEncrypted, obsPasswordEncrypted, ...safe } = profile
+  const { streamKeyEncrypted, obsPasswordEncrypted, kickStreamKeyEncrypted, lastPrimaryService, ...safe } = profile
   return {
     ...safe,
+    kickEnabled: Boolean(safe.kickEnabled),
+    kickServer: safe.kickServer || DEFAULT_KICK_SERVER,
+    hasKickStreamKey: Boolean(kickStreamKeyEncrypted),
     hasStreamKey: Boolean(streamKeyEncrypted),
     hasObsPassword: Boolean(obsPasswordEncrypted),
   }
@@ -398,6 +406,9 @@ function attachClientEvents(profile, client) {
     const runtime = runtimeFor(profile.id)
     runtime.streaming = Boolean(event.outputActive)
     runtime.state = event.outputActive ? 'live' : 'ready'
+    if (event.outputState === 'OBS_WEBSOCKET_OUTPUT_STOPPED' && relays.has(profile.id) && !stopping.has(profile.id)) {
+      await stopRelay(profile, client)
+    }
     if (!event.outputActive) {
       runtime.startedAt = null
       runtime.endAt = null
@@ -497,6 +508,17 @@ async function applyStreamSettings(profile, client) {
   let streamServiceType = current.streamServiceType
   const streamServiceSettings = { ...(current.streamServiceSettings || {}), key }
 
+  // Si OBS quedó apuntando al relay local (cierre inesperado), volver al servicio real.
+  if (String(streamServiceSettings.server || '').includes(RELAY_APP)) {
+    const original = profile.lastPrimaryService
+    streamServiceType = original?.streamServiceType || 'rtmp_common'
+    Object.assign(streamServiceSettings, original?.streamServiceSettings || {
+      service: profile.serviceName || profile.platform || 'Twitch',
+      server: 'auto',
+    }, { key })
+    if (streamServiceType === 'rtmp_common') delete streamServiceSettings.use_auth
+  }
+
   if (profile.serviceType === 'rtmp_custom' && profile.server) {
     streamServiceType = 'rtmp_custom'
     streamServiceSettings.server = profile.server
@@ -514,6 +536,86 @@ async function applyStreamSettings(profile, client) {
     streamServiceType,
     streamServiceSettings,
   })
+  return { streamServiceType, streamServiceSettings }
+}
+
+function primaryTargetUrl({ streamServiceType, streamServiceSettings }) {
+  let server = String(streamServiceSettings.server || '').trim()
+  if (streamServiceType === 'rtmp_common' && !/^rtmps?:\/\//i.test(server)) {
+    const service = String(streamServiceSettings.service || '')
+    if (!/twitch/i.test(service)) {
+      throw new Error(`Para transmitir también en Kick, configurá ${service || 'el servicio principal'} con un servidor RTMP personalizado.`)
+    }
+    server = DEFAULT_TWITCH_SERVER
+  }
+  return `${server.replace(/\/+$/, '')}/${streamServiceSettings.key}`
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.unref()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+function ffmpegPath() {
+  return require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked')
+}
+
+async function startRelay(profile, client, primary) {
+  const kickKey = decryptSecret(profile.kickStreamKeyEncrypted)
+  if (!kickKey) throw new Error('Kick está activado pero no tiene clave de transmisión.')
+  const kickServer = (profile.kickServer || DEFAULT_KICK_SERVER).trim().replace(/\/+$/, '')
+  const targets = [primaryTargetUrl(primary), `${kickServer}/${kickKey}`]
+  if (targets.some((target) => target.includes('|'))) throw new Error('Las claves de transmisión no pueden contener "|".')
+
+  const port = await freePort()
+  const child = spawn(ffmpegPath(), [
+    '-hide_banner', '-loglevel', 'error',
+    '-listen', '1', '-i', `rtmp://127.0.0.1:${port}/${RELAY_APP}/stream`,
+    '-map', '0', '-c', 'copy',
+    '-f', 'tee', targets.map((target) => `[f=flv:onfail=ignore]${target}`).join('|'),
+  ], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000) })
+  child.once('error', (error) => { stderr += error.message })
+  child.once('exit', (code) => {
+    if (relays.get(profile.id) !== child) return
+    relays.delete(profile.id)
+    const runtime = runtimeFor(profile.id)
+    if (runtime.streaming && code && !stopping.has(profile.id)) {
+      runtime.error = `El relay Twitch/Kick se cortó: ${stderr.trim().split('\n').pop() || `código ${code}`}`
+      broadcast()
+    }
+  })
+  relays.set(profile.id, child)
+
+  profile.lastPrimaryService = primary
+  await writeJson('profiles.json', profiles)
+  await client.call('SetStreamServiceSettings', {
+    streamServiceType: 'rtmp_custom',
+    streamServiceSettings: { server: `rtmp://127.0.0.1:${port}/${RELAY_APP}`, key: 'stream', use_auth: false },
+  })
+  await wait(1000)
+  if (child.exitCode !== null) {
+    await stopRelay(profile, client)
+    throw new Error(`No se pudo iniciar el relay de Kick: ${stderr.trim() || 'ffmpeg terminó'}`)
+  }
+}
+
+async function stopRelay(profile, client) {
+  const child = relays.get(profile.id)
+  relays.delete(profile.id)
+  if (child && child.exitCode === null) setTimeout(() => child.kill(), 3000)
+  if (client && profile.lastPrimaryService) {
+    await client.call('SetStreamServiceSettings', profile.lastPrimaryService).catch(() => {})
+  }
 }
 
 async function startProfile(id, durationSeconds) {
@@ -524,19 +626,28 @@ async function startProfile(id, durationSeconds) {
   if (runtime.streaming) throw new Error('Este streamer ya está transmitiendo.')
 
   const seconds = Math.max(60, Math.min(Number(durationSeconds) || 3600, 7 * 24 * 3600))
-  await applyStreamSettings(profile, client)
+  const primary = await applyStreamSettings(profile, client)
+  if (profile.kickEnabled) {
+    if (!primary) throw new Error('Configurá la clave de transmisión principal para usar Kick al mismo tiempo.')
+    await startRelay(profile, client, primary)
+  }
   if (profile.initialScene) {
     await client.call('SetCurrentProgramScene', { sceneName: profile.initialScene })
   }
-  await client.call('StartStream')
 
   let status
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    status = await client.call('GetStreamStatus')
-    if (status.outputActive) break
-    await wait(250)
+  try {
+    await client.call('StartStream')
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      status = await client.call('GetStreamStatus')
+      if (status.outputActive) break
+      await wait(250)
+    }
+    if (!status?.outputActive) throw new Error('OBS recibió la orden, pero no confirmó el inicio del stream.')
+  } catch (error) {
+    if (relays.has(id)) await stopRelay(profile, client)
+    throw error
   }
-  if (!status?.outputActive) throw new Error('OBS recibió la orden, pero no confirmó el inicio del stream.')
 
   const confirmedAt = Date.now()
   runtime.streaming = true
@@ -559,6 +670,10 @@ async function stopProfile(id) {
     if (client) {
       const status = await client.call('GetStreamStatus')
       if (status.outputActive) await client.call('StopStream')
+    }
+    if (relays.has(id)) {
+      await wait(500)
+      await stopRelay(profile, client)
     }
     runtime.streaming = false
     runtime.state = 'ready'
@@ -626,6 +741,10 @@ function registerIpc() {
       lightweightInstance: Boolean(input.lightweightInstance),
       autoLaunch: Boolean(input.autoLaunch),
       closeAfterStop: Boolean(input.closeAfterStop),
+      kickEnabled: Boolean(input.kickEnabled),
+      kickServer: input.kickServer?.trim() || DEFAULT_KICK_SERVER,
+      kickStreamKeyEncrypted: input.kickStreamKey ? encryptSecret(input.kickStreamKey) : existing?.kickStreamKeyEncrypted || '',
+      lastPrimaryService: existing?.lastPrimaryService,
       streamKeyEncrypted: input.streamKey ? encryptSecret(input.streamKey) : existing?.streamKeyEncrypted || '',
       obsPasswordEncrypted: input.obsPassword ? encryptSecret(input.obsPassword) : existing?.obsPasswordEncrypted || '',
       createdAt: existing?.createdAt || now,
@@ -752,6 +871,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   appIsQuitting = true
+  for (const child of relays.values()) child.kill()
 })
 
 app.on('activate', () => {
